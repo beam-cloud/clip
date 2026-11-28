@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/beam-cloud/clip/pkg/common"
 )
@@ -104,7 +105,10 @@ type ClipStorageOpts struct {
 	ContentCacheAvailable bool
 	UseCheckpoints        bool        // Enable checkpoint-based partial decompression for OCI layers
 	RegistryCredProvider  interface{} // Registry authentication (for OCI storage)
-	ReadTraceObserver     common.ReadTraceObserver
+	// RegistryTransport is passed to OCI storage without replacing its dialer
+	// or proxy policy; supplied transports disable ambient credential fallback.
+	RegistryTransport http.RoundTripper
+	ReadTraceObserver common.ReadTraceObserver
 }
 
 func NewClipStorage(opts ClipStorageOpts) (ClipStorageInterface, error) {
@@ -190,6 +194,7 @@ func NewClipStorage(opts ClipStorageOpts) (ClipStorageInterface, error) {
 		storage, err = NewOCIClipStorage(OCIClipStorageOpts{
 			Metadata:              metadata,
 			CredProvider:          credProvider,
+			RegistryTransport:     opts.RegistryTransport,
 			ContentCache:          opts.ContentCache,
 			ContentCacheAvailable: opts.ContentCacheAvailable,
 			DiskCacheDir:          opts.CachePath,

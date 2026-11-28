@@ -173,8 +173,12 @@ func (s *OCIClipStorage) parallelBlobTransport(digest string) http.RoundTripper 
 		return nil
 	}
 
+	inner := s.registryTransport
+	if inner == nil {
+		inner = blobRangeTransport()
+	}
 	return newParallelBlobTransport(parallelBlobPullConfig{
-		inner:            blobRangeTransport(),
+		inner:            inner,
 		registryHost:     normalizedRegistryHost(s.storageInfo.RegistryURL),
 		digest:           digest,
 		size:             size,

@@ -48,9 +48,10 @@ type OCIClipStorage struct {
 	diskCacheDir          string // Local disk cache directory for decompressed layers
 	httpClient            *http.Client
 	credProvider          common.RegistryCredentialProvider // Credential provider for registry auth
-	contentCache          ContentCache                      // Remote content cache (blobcache)
-	contentCacheAvailable bool                              // is there an available content cache for range reads?
-	useCheckpoints        bool                              // Enable checkpoint-based partial decompression
+	registryTransport     http.RoundTripper
+	contentCache          ContentCache // Remote content cache (blobcache)
+	contentCacheAvailable bool         // is there an available content cache for range reads?
+	useCheckpoints        bool         // Enable checkpoint-based partial decompression
 	readTraceObserver     common.ReadTraceObserver
 	mu                    sync.RWMutex
 	contentCacheWarmMu    sync.Mutex
@@ -157,12 +158,16 @@ func (g *layerDecompressGroup) Do(ctx context.Context, key string, fn func() err
 }
 
 type OCIClipStorageOpts struct {
-	Metadata              *common.ClipArchiveMetadata
-	CredProvider          common.RegistryCredentialProvider // optional credential provider for registry authentication
-	ContentCache          ContentCache                      // optional remote content cache (blobcache)
-	ContentCacheAvailable bool                              // is there an available content cache for range reads?
-	DiskCacheDir          string                            // optional local disk cache directory
-	UseCheckpoints        bool                              // Enable checkpoint-based partial decompression (default: false)
+	Metadata     *common.ClipArchiveMetadata
+	CredProvider common.RegistryCredentialProvider // optional credential provider for registry authentication
+	// RegistryTransport is retained for all registry requests and parallel/range
+	// reads. It must support concurrent use and remain valid for storage lifetime.
+	// When supplied, nil/missing provider credentials use anonymous auth.
+	RegistryTransport     http.RoundTripper
+	ContentCache          ContentCache // optional remote content cache (blobcache)
+	ContentCacheAvailable bool         // is there an available content cache for range reads?
+	DiskCacheDir          string       // optional local disk cache directory
+	UseCheckpoints        bool         // Enable checkpoint-based partial decompression (default: false)
 	ReadTraceObserver     common.ReadTraceObserver
 }
 
@@ -192,7 +197,11 @@ func NewOCIClipStorage(opts OCIClipStorageOpts) (*OCIClipStorage, error) {
 	// Determine which credential provider to use
 	credProvider := opts.CredProvider
 	if credProvider == nil {
-		credProvider = common.DefaultProvider()
+		if opts.RegistryTransport != nil {
+			credProvider = common.NewPublicOnlyProvider()
+		} else {
+			credProvider = common.DefaultProvider()
+		}
 	}
 
 	storage := &OCIClipStorage{
@@ -200,8 +209,9 @@ func NewOCIClipStorage(opts OCIClipStorageOpts) (*OCIClipStorage, error) {
 		storageInfo:           &storageInfo,
 		layerCache:            make(map[string]v1.Layer),
 		diskCacheDir:          diskCacheDir,
-		httpClient:            &http.Client{},
+		httpClient:            &http.Client{Transport: opts.RegistryTransport},
 		credProvider:          credProvider,
+		registryTransport:     opts.RegistryTransport,
 		contentCache:          opts.ContentCache,
 		contentCacheAvailable: opts.ContentCacheAvailable,
 		useCheckpoints:        opts.UseCheckpoints,
@@ -337,6 +347,9 @@ func (s *OCIClipStorage) imageReference() string {
 
 func (s *OCIClipStorage) remoteOptions(ctx context.Context) []remote.Option {
 	remoteOpts := []remote.Option{remote.WithContext(ctx)}
+	if s.registryTransport != nil {
+		remoteOpts = append(remoteOpts, remote.WithTransport(s.registryTransport))
+	}
 
 	authConfig, err := s.credProvider.GetCredentials(ctx, s.storageInfo.RegistryURL, s.storageInfo.Repository)
 	if err != nil && err != common.ErrNoCredentials {
@@ -345,7 +358,7 @@ func (s *OCIClipStorage) remoteOptions(ctx context.Context) []remote.Option {
 			Str("registry", s.storageInfo.RegistryURL).
 			Str("repository", s.storageInfo.Repository).
 			Str("provider", s.credProvider.Name()).
-			Msg("Failed to get credentials from provider, falling back to keychain")
+			Msg("Failed to get credentials from registry provider")
 	}
 
 	if authConfig != nil {
@@ -360,6 +373,8 @@ func (s *OCIClipStorage) remoteOptions(ctx context.Context) []remote.Option {
 			Bool("has_registry_token", authConfig.RegistryToken != "").
 			Msg("Using credentials from provider for layer init")
 		remoteOpts = append(remoteOpts, remote.WithAuth(authn.FromConfig(*authConfig)))
+	} else if s.registryTransport != nil {
+		remoteOpts = append(remoteOpts, remote.WithAuth(authn.Anonymous))
 	} else {
 		log.Warn().
 			Err(err).

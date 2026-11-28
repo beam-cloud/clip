@@ -3,6 +3,7 @@ package clip
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,9 +76,13 @@ type MountOptions struct {
 	Credentials           storage.ClipStorageCredentials
 	UseCheckpoints        bool        // Enable checkpoint-based partial decompression for OCI layers
 	RegistryCredProvider  interface{} // Registry authentication (for OCI archives)
-	ReadTraceObserver     common.ReadTraceObserver
-	PrepareConcurrency    int
-	PrepareProgress       func(storage.PrepareProgress)
+	// RegistryTransport guards every registry request, including redirects and
+	// parallel range reads. When supplied, automatic ambient auth is disabled.
+	// The caller owns its lifetime and must support concurrent requests.
+	RegistryTransport  http.RoundTripper
+	ReadTraceObserver  common.ReadTraceObserver
+	PrepareConcurrency int
+	PrepareProgress    func(storage.PrepareProgress)
 }
 
 type StoreS3Options struct {
@@ -309,6 +314,7 @@ func openArchiveStorage(options MountOptions) (storage.ClipStorageInterface, err
 		UseCheckpoints:        options.UseCheckpoints,
 		ContentCacheAvailable: options.ContentCacheAvailable,
 		RegistryCredProvider:  options.RegistryCredProvider,
+		RegistryTransport:     options.RegistryTransport,
 		ReadTraceObserver:     options.ReadTraceObserver,
 	})
 	if err != nil {
@@ -367,19 +373,22 @@ func StoreS3(storeS3Opts StoreS3Options) error {
 
 // CreateFromOCIImageOptions configures OCI image indexing
 type CreateFromOCIImageOptions struct {
-	ImageRef         string      // Registry image reference used for fetching and metadata
-	StorageImageRef  string      // Optional: image reference to store in metadata (defaults to ImageRef)
-	LocalLayoutPath  string      // Optional OCI image-layout directory to read instead of the registry
-	OutputPath       string      // Path for the metadata-only .clip archive
-	CheckpointMiB    int64       // Gzip checkpoint interval
-	CredProvider     interface{} // Optional registry credential provider
-	ProgressChan     chan<- OCIIndexProgress
-	Platform         *v1.Platform
-	ContentCache     storage.ContentCache    // Optional cache to warm with decompressed layer streams
-	ContentCacheDir  string                  // Optional temp directory for layer cache upload spooling
-	SeedDecompressed bool                    // Store freshly indexed layers' decompressed bytes in ContentCache
-	LayerIndexCache  storage.LayerIndexCache // Optional per-layer index artifact cache (skips pull+index on hit)
-	IndexConcurrency int                     // Max layers indexed concurrently (default 4)
+	ImageRef        string      // Registry image reference used for fetching and metadata
+	StorageImageRef string      // Optional: image reference to store in metadata (defaults to ImageRef)
+	LocalLayoutPath string      // Optional OCI image-layout directory to read instead of the registry
+	OutputPath      string      // Path for the metadata-only .clip archive
+	CheckpointMiB   int64       // Gzip checkpoint interval
+	CredProvider    interface{} // Optional registry credential provider
+	// RegistryTransport is passed unchanged to every registry request. A nil
+	// provider with a supplied transport uses anonymous auth, never ambient auth.
+	RegistryTransport http.RoundTripper
+	ProgressChan      chan<- OCIIndexProgress
+	Platform          *v1.Platform
+	ContentCache      storage.ContentCache    // Optional cache to warm with decompressed layer streams
+	ContentCacheDir   string                  // Optional temp directory for layer cache upload spooling
+	SeedDecompressed  bool                    // Store freshly indexed layers' decompressed bytes in ContentCache
+	LayerIndexCache   storage.LayerIndexCache // Optional per-layer index artifact cache (skips pull+index on hit)
+	IndexConcurrency  int                     // Max layers indexed concurrently (default 4)
 }
 
 // CreateFromOCIImage creates a metadata-only index (.clip) file from an OCI image
@@ -404,18 +413,19 @@ func CreateFromOCIImage(ctx context.Context, options CreateFromOCIImageOptions) 
 
 	archiver := NewClipArchiver()
 	err := archiver.CreateFromOCI(ctx, IndexOCIImageOptions{
-		ImageRef:         options.ImageRef,
-		StorageImageRef:  options.StorageImageRef,
-		LocalLayoutPath:  options.LocalLayoutPath,
-		CheckpointMiB:    options.CheckpointMiB,
-		CredProvider:     credProvider,
-		ProgressChan:     options.ProgressChan,
-		Platform:         options.Platform,
-		ContentCache:     options.ContentCache,
-		ContentCacheDir:  options.ContentCacheDir,
-		SeedDecompressed: options.SeedDecompressed,
-		LayerIndexCache:  options.LayerIndexCache,
-		IndexConcurrency: options.IndexConcurrency,
+		ImageRef:          options.ImageRef,
+		StorageImageRef:   options.StorageImageRef,
+		LocalLayoutPath:   options.LocalLayoutPath,
+		CheckpointMiB:     options.CheckpointMiB,
+		CredProvider:      credProvider,
+		RegistryTransport: options.RegistryTransport,
+		ProgressChan:      options.ProgressChan,
+		Platform:          options.Platform,
+		ContentCache:      options.ContentCache,
+		ContentCacheDir:   options.ContentCacheDir,
+		SeedDecompressed:  options.SeedDecompressed,
+		LayerIndexCache:   options.LayerIndexCache,
+		IndexConcurrency:  options.IndexConcurrency,
 	}, options.OutputPath)
 
 	if err != nil {

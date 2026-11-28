@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"runtime"
@@ -62,18 +63,22 @@ type OCIIndexProgress struct {
 
 // IndexOCIImageOptions configures the OCI indexer
 type IndexOCIImageOptions struct {
-	ImageRef         string                            // Registry image reference used for fetching and metadata
-	StorageImageRef  string                            // Optional: image reference to store in metadata (defaults to ImageRef)
-	LocalLayoutPath  string                            // Optional OCI image-layout directory to read instead of the registry
-	CheckpointMiB    int64                             // Checkpoint every N MiB (default 2)
-	CredProvider     common.RegistryCredentialProvider // optional credential provider for registry authentication
-	ProgressChan     chan<- OCIIndexProgress           // optional channel for progress updates
-	Platform         *v1.Platform                      // Target platform (defaults to linux/runtime.GOARCH)
-	ContentCache     storage.ContentCache              // optional remote cache for fully decompressed layers
-	ContentCacheDir  string                            // optional temp directory for cache upload spooling
-	SeedDecompressed bool                              // store each freshly indexed layer's decompressed bytes in ContentCache
-	LayerIndexCache  storage.LayerIndexCache           // optional cache of per-layer index artifacts (skips pull+index on hit)
-	IndexConcurrency int                               // max layers indexed concurrently (default 4)
+	ImageRef        string                            // Registry image reference used for fetching and metadata
+	StorageImageRef string                            // Optional: image reference to store in metadata (defaults to ImageRef)
+	LocalLayoutPath string                            // Optional OCI image-layout directory to read instead of the registry
+	CheckpointMiB   int64                             // Checkpoint every N MiB (default 2)
+	CredProvider    common.RegistryCredentialProvider // optional credential provider for registry authentication
+	// RegistryTransport is used unchanged for all registry requests. With a
+	// supplied transport, only explicit provider credentials or anonymous auth
+	// are used. The caller owns its lifetime and concurrent-use safety.
+	RegistryTransport http.RoundTripper
+	ProgressChan      chan<- OCIIndexProgress // optional channel for progress updates
+	Platform          *v1.Platform            // Target platform (defaults to linux/runtime.GOARCH)
+	ContentCache      storage.ContentCache    // optional remote cache for fully decompressed layers
+	ContentCacheDir   string                  // optional temp directory for cache upload spooling
+	SeedDecompressed  bool                    // store each freshly indexed layer's decompressed bytes in ContentCache
+	LayerIndexCache   storage.LayerIndexCache // optional cache of per-layer index artifacts (skips pull+index on hit)
+	IndexConcurrency  int                     // max layers indexed concurrently (default 4)
 
 	// seeder runs SeedDecompressed uploads off the indexing goroutines so a
 	// slow store does not hold an indexing slot; set by IndexOCIImage.
@@ -134,10 +139,17 @@ func loadOCIImage(ctx context.Context, opts IndexOCIImageOptions, platform v1.Pl
 
 	credProvider := opts.CredProvider
 	if credProvider == nil {
-		credProvider = common.DefaultProvider()
+		if opts.RegistryTransport != nil {
+			credProvider = common.NewPublicOnlyProvider()
+		} else {
+			credProvider = common.DefaultProvider()
+		}
 	}
 
 	remoteOpts := []remote.Option{remote.WithContext(ctx), remote.WithPlatform(platform)}
+	if opts.RegistryTransport != nil {
+		remoteOpts = append(remoteOpts, remote.WithTransport(opts.RegistryTransport))
+	}
 	log.Debug().
 		Str("registry", ref.Context().RegistryStr()).
 		Str("os", platform.OS).
@@ -149,10 +161,12 @@ func loadOCIImage(ctx context.Context, opts IndexOCIImageOptions, platform v1.Pl
 			Err(err).
 			Str("registry", ref.Context().RegistryStr()).
 			Str("provider", credProvider.Name()).
-			Msg("Failed to get credentials from provider, falling back to keychain")
+			Msg("Failed to get credentials from registry provider")
 	}
 	if authConfig != nil {
 		remoteOpts = append(remoteOpts, remote.WithAuth(authn.FromConfig(*authConfig)))
+	} else if opts.RegistryTransport != nil {
+		remoteOpts = append(remoteOpts, remote.WithAuth(authn.Anonymous))
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	}
