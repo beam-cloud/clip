@@ -91,6 +91,9 @@ type StoreS3Options struct {
 
 const immutableMetadataCacheTimeout = 24 * time.Hour
 
+// readAhead is how much of an image the kernel reads at a time.
+const readAhead = 1024 * 1024
+
 func immutableFilesystemOptions() *fs.Options {
 	timeout := immutableMetadataCacheTimeout
 	return &fs.Options{
@@ -239,7 +242,7 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 		SyncRead:             false,
 		RememberInodes:       true,
 		MaxWrite:             1024 * 1024,
-		MaxReadAhead:         1024 * 1024,
+		MaxReadAhead:         readAhead,
 		// go-fuse answers with whatever part of a read fits its pipe, and the
 		// kernel takes a short answer for the end of the file.
 		DisableSplice: true,
@@ -259,6 +262,9 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 			serverError <- err
 			close(serverError)
 			return err
+		}
+		if err := setReadAhead(options.MountPoint, readAhead); err != nil {
+			log.Info().Err(err).Str("mount_point", options.MountPoint).Msg("image reads keep the kernel's read-ahead")
 		}
 		go func() {
 			server.Wait()

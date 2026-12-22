@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -78,6 +80,25 @@ func TestRealFuseReadsEveryByte(t *testing.T) {
 		require.NoError(t, file.Close())
 		require.NoError(t, server.Unmount())
 	}
+}
+
+// FUSE can only lower the read-ahead that a mount starts with.
+func TestRealFuseReadsAhead(t *testing.T) {
+	requireRealFuse(t)
+	source, mount := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(source, "file"), make([]byte, 100), 0644))
+	archive := filepath.Join(t.TempDir(), "image.clip")
+	require.NoError(t, NewClipArchiver().Create(ClipArchiverOptions{SourcePath: source, OutputFile: archive, ArchivePath: archive}))
+	start, _, server, err := MountArchive(MountOptions{ArchivePath: archive, MountPoint: mount, Stateless: true})
+	require.NoError(t, err)
+	require.NoError(t, start())
+	t.Cleanup(func() { _ = server.Unmount() })
+
+	var stat unix.Stat_t
+	require.NoError(t, unix.Stat(mount, &stat))
+	kb, err := os.ReadFile(fmt.Sprintf("/sys/class/bdi/%d:%d/read_ahead_kb", unix.Major(stat.Dev), unix.Minor(stat.Dev)))
+	require.NoError(t, err)
+	require.Equal(t, strconv.Itoa(readAhead>>10), strings.TrimSpace(string(kb)))
 }
 
 // A process that gets signals all the time still reads its mapped files, and
