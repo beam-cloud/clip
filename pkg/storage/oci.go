@@ -494,17 +494,37 @@ func (s *OCIClipStorage) ClientLocalFileView(ctx context.Context, node *common.C
 	}, true, nil
 }
 
+// layerOnDisk reports whether the layer's file holds every byte the image
+// refers to. A shorter one is damaged, and is fetched again.
+func (s *OCIClipStorage) layerOnDisk(decompressedHash, layerPath string) bool {
+	info, err := os.Stat(layerPath)
+	return err == nil && info.Mode().IsRegular() && info.Size() >= s.contentCacheReadLimit(decompressedHash, nil)
+}
+
+// trustLayerSize lowers what layerOnDisk expects to the size of a layer whose
+// hash was just verified. An index that refers past the end of a layer must not
+// have it fetched again for every read.
+func (s *OCIClipStorage) trustLayerSize(decompressedHash, layerPath string) {
+	info, err := os.Stat(layerPath)
+	if err != nil {
+		return
+	}
+	limit := s.contentCacheReadLimit(decompressedHash, nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit > info.Size() {
+		s.layerLimitByHash[decompressedHash] = info.Size()
+	}
+}
+
 func (s *OCIClipStorage) localDecompressedLayer(decompressedHash string) (*localDecompressedLayer, bool, error) {
 	if cached, ok := s.localLayers.Load(decompressedHash); ok {
 		return cached.(*localDecompressedLayer), true, nil
 	}
 
 	layerPath := s.getDecompressedCachePath(decompressedHash)
-	if _, err := os.Stat(layerPath); err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
+	if !s.layerOnDisk(decompressedHash, layerPath) {
+		return nil, false, nil
 	}
 
 	layer := &localDecompressedLayer{
@@ -567,21 +587,20 @@ func (s *OCIClipStorage) ReadFileContext(ctx context.Context, node *common.ClipN
 	// Try disk cache first
 	if decompressedHash != "" {
 		layerPath := s.getDecompressedCachePath(decompressedHash)
-		if _, err := os.Stat(layerPath); err == nil {
-			log.Debug().
-				Str("layer_digest", remote.LayerDigest).
-				Str("decompressed_hash", decompressedHash).
-				Int64("offset", wantUStart).
-				Int64("length", readLen).
-				Msg("disk cache hit - using local decompressed layer")
+		if s.layerOnDisk(decompressedHash, layerPath) {
 			warmDecision := s.scheduleDecompressedLayerContentCacheWarm(decompressedHash, layerPath)
-			metrics.RecordReadHit()
-			readSource = "disk_cache"
-			readAttrs["cache_result"] = "hit"
-			readAttrs["cache_tier"] = "local_decompressed_layer"
-			readAttrs["content_cache_warm"] = warmDecision
-			return s.readFromDiskCacheObserved(ctx, node.Path, remote.LayerDigest, decompressedHash, layerPath, wantUStart, dest[:readLen])
+			n, err := s.readFromDiskCacheObserved(ctx, node.Path, remote.LayerDigest, decompressedHash, layerPath, wantUStart, dest[:readLen])
+			if err == nil {
+				metrics.RecordReadHit()
+				readSource = "disk_cache"
+				readAttrs["cache_result"] = "hit"
+				readAttrs["cache_tier"] = "local_decompressed_layer"
+				readAttrs["content_cache_warm"] = warmDecision
+				return n, nil
+			}
 		}
+		// The layer was evicted or is unreadable; look for it again next time.
+		s.localLayers.Delete(decompressedHash)
 	}
 
 	// Try remote ContentCache range read
@@ -732,17 +751,21 @@ func (s *OCIClipStorage) ReadFileContext(ctx context.Context, node *common.ClipN
 	}
 
 	// Fallback: decompress entire layer and cache (for future range reads)
-	decompressedHash, layerPath, err := s.ensureLayerCached(ctx, remote.LayerDigest)
-	if err != nil {
-		return 0, err
-	}
-
-	// Now read the range we need from the newly cached layer
 	readSource = "decompressed_layer"
 	readAttrs["cache_result"] = "miss"
 	readAttrs["cache_tier"] = "oci_decompressed_layer"
 	readAttrs["fallback"] = "oci_decompress"
-	return s.readFromDiskCacheObserved(ctx, node.Path, remote.LayerDigest, decompressedHash, layerPath, wantUStart, dest[:readLen])
+	for attempt := 1; ; attempt++ {
+		decompressedHash, layerPath, err := s.ensureLayerCached(ctx, remote.LayerDigest)
+		if err != nil {
+			return 0, err
+		}
+		// The layer can be evicted before it is read, or turn out unreadable.
+		n, err := s.readFromDiskCacheObserved(ctx, node.Path, remote.LayerDigest, decompressedHash, layerPath, wantUStart, dest[:readLen])
+		if err == nil || errors.Is(err, io.EOF) || attempt == readAttempts || ctx.Err() != nil {
+			return n, err
+		}
+	}
 }
 
 // ensureLayerCached ensures the decompressed layer is available on disk
@@ -757,7 +780,7 @@ func (s *OCIClipStorage) ensureLayerCached(ctx context.Context, digest string) (
 	layerPath := s.getDecompressedCachePath(decompressedHash)
 
 	// Fast path: check if already cached on disk (outside lock for performance)
-	if _, err := os.Stat(layerPath); err == nil {
+	if s.layerOnDisk(decompressedHash, layerPath) {
 		log.Debug().Str("digest", digest).Str("decompressed_hash", decompressedHash).Msg("disk cache hit")
 		s.scheduleDecompressedLayerContentCacheWarm(decompressedHash, layerPath)
 		return decompressedHash, layerPath, nil
@@ -774,13 +797,13 @@ func (s *OCIClipStorage) ensureLayerCached(ctx context.Context, digest string) (
 	waitStart := time.Now()
 	decompressKey := layerDecompressKey(decompressedHash, layerPath)
 	var shared bool
-	err := retryLayerMaterialize(ctx, digest, func() error {
+	err := retryRead(ctx, digest, func() error {
 		var attemptErr error
 		shared, attemptErr = globalLayerDecompress.Do(ctx, decompressKey, func() error {
 			// Double-check disk cache inside the process-wide singleflight. A
 			// separate OCIClipStorage instance may have materialized the same layer
 			// between our fast-path stat and entering this call.
-			if _, err := os.Stat(layerPath); err == nil {
+			if s.layerOnDisk(decompressedHash, layerPath) {
 				log.Debug().Str("digest", digest).Str("decompressed_hash", decompressedHash).Msg("disk cache hit (after global lock)")
 				s.scheduleDecompressedLayerContentCacheWarm(decompressedHash, layerPath)
 				return nil
@@ -798,7 +821,7 @@ func (s *OCIClipStorage) ensureLayerCached(ctx context.Context, digest string) (
 
 			// Another worker process may have completed the layer while this process
 			// was waiting on the shared disk lock.
-			if _, err := os.Stat(layerPath); err == nil {
+			if s.layerOnDisk(decompressedHash, layerPath) {
 				s.scheduleDecompressedLayerContentCacheWarm(decompressedHash, layerPath)
 				return nil
 			}
@@ -823,7 +846,12 @@ func (s *OCIClipStorage) ensureLayerCached(ctx context.Context, digest string) (
 				Success:          err == nil,
 				Error:            errorString(err),
 			})
-			return err
+			if err != nil {
+				s.forgetLayer(digest)
+				return err
+			}
+			s.trustLayerSize(decompressedHash, layerPath)
+			return nil
 		})
 		return attemptErr
 	})
@@ -853,37 +881,12 @@ func (s *OCIClipStorage) ensureLayerCached(ctx context.Context, digest string) (
 	return decompressedHash, layerPath, nil
 }
 
-// Materializing a layer streams it whole from the registry or the content
-// cache, so one reset connection or throttled response fails the stream, and
-// with it every process whose read is waiting on that layer in the
-// singleflight: each of them gets EIO at the same moment, which in a fresh
-// container is an ImportError. Those failures are transient, so the read
-// retries a few times before giving up. Waiters that shared a failed attempt
-// retry too, and one of them leads the next attempt.
-const (
-	layerMaterializeAttempts     = 4
-	layerMaterializeRetryBackoff = 500 * time.Millisecond
-)
-
-func retryLayerMaterialize(ctx context.Context, digest string, attempt func() error) error {
-	var err error
-	for i := 1; i <= layerMaterializeAttempts; i++ {
-		err = attempt()
-		if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
-		if i == layerMaterializeAttempts {
-			break
-		}
-		backoff := layerMaterializeRetryBackoff * time.Duration(1<<(i-1))
-		log.Warn().Err(err).Str("layer_digest", digest).Int("attempt", i).Dur("retry_in", backoff).Msg("layer materialization failed, retrying")
-		select {
-		case <-time.After(backoff):
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return err
+// forgetLayer drops the registry handle of a layer that could not be fetched:
+// it keeps the credentials it was made with, which expire.
+func (s *OCIClipStorage) forgetLayer(digest string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.layerCache, digest)
 }
 
 // getDecompressedCachePath returns the cache path for a decompressed hash
@@ -919,7 +922,8 @@ func (s *OCIClipStorage) getContentHash(layerDigest string) string {
 	return s.getDecompressedHash(layerDigest)
 }
 
-// readFromDiskCache reads data from the cached layer file
+// readFromDiskCache reads data from the cached layer file. A layer that opens
+// but cannot be read is removed, so that it is fetched again.
 func (s *OCIClipStorage) readFromDiskCache(layerPath string, offset int64, dest []byte) (int, error) {
 	f, err := os.Open(layerPath)
 	if err != nil {
@@ -927,17 +931,14 @@ func (s *OCIClipStorage) readFromDiskCache(layerPath string, offset int64, dest 
 	}
 	defer f.Close()
 
-	// Seek to desired offset
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return 0, fmt.Errorf("failed to seek to offset %d: %w", offset, err)
-	}
-
-	// Read requested data
-	n, err := io.ReadFull(f, dest)
+	n, err := f.ReadAt(dest, offset)
 	if err != nil {
+		if !errors.Is(err, io.EOF) {
+			log.Warn().Err(err).Str("path", layerPath).Msg("removing an unreadable layer from the disk cache")
+			_ = os.Remove(layerPath)
+		}
 		return n, fmt.Errorf("failed to read from cache: %w", err)
 	}
-
 	return n, nil
 }
 

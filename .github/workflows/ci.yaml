@@ -4,10 +4,6 @@ on: [push]
 
 jobs:
   test:
-    defaults:
-      run:
-        working-directory: pkg/clip
-
     runs-on: ubuntu-latest
     strategy:
       max-parallel: 4
@@ -21,5 +17,8 @@ jobs:
           go-version: "1.25"
       - name: Install dependencies
         run: go mod download
-      - name: Run tests
-        run: go test -v ./...
+      - name: Run tests, with real FUSE mounts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
+          [ -e /bin/fusermount ] || sudo ln -s "$(command -v fusermount3)" /bin/fusermount
+          sudo env "PATH=$PATH" "HOME=$HOME" CLIP_REAL_FUSE_TESTS=1 go test -race ./pkg/...
