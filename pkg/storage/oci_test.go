@@ -1282,6 +1282,9 @@ func TestOCIStorage_LayerFetchError(t *testing.T) {
 		digest:     digest,
 		fetchError: errors.New("network error"),
 	}
+	previousFetch := fetchOCILayerByDigest
+	defer func() { fetchOCILayerByDigest = previousFetch }()
+	fetchOCILayerByDigest = func(context.Context, *OCIClipStorage, string) (v1.Layer, error) { return layer, nil }
 
 	// Create storage
 	metadata := &common.ClipArchiveMetadata{
@@ -3612,14 +3615,14 @@ func TestNoteContentCacheServedCrossesThresholdOnce(t *testing.T) {
 
 // A transient failure of the layer stream must not fail the read: the caller
 // retries, and a waiter that shared the failed attempt retries as well.
-func TestRetryLayerMaterializeRetriesTransientFailuresForOwnerAndWaiters(t *testing.T) {
+func TestRetryReadRetriesTransientFailuresForOwnerAndWaiters(t *testing.T) {
 	group := newLayerDecompressGroup()
 	var attempts atomic.Int32
 	ownerStarted := make(chan struct{})
 	waiterJoined := make(chan struct{})
 
 	materialize := func(ctx context.Context) error {
-		return retryLayerMaterialize(ctx, "sha256:layer", func() error {
+		return retryRead(ctx, "sha256:layer", func() error {
 			_, err := group.Do(ctx, "layer", func() error {
 				n := attempts.Add(1)
 				if n == 1 {
@@ -3653,18 +3656,18 @@ func TestRetryLayerMaterializeRetriesTransientFailuresForOwnerAndWaiters(t *test
 	require.LessOrEqual(t, attempts.Load(), int32(3), "retries share one attempt through the singleflight")
 }
 
-func TestRetryLayerMaterializeGivesUpAfterTheBudgetAndNotOnCancellation(t *testing.T) {
+func TestRetryReadGivesUpAfterTheBudgetAndNotOnCancellation(t *testing.T) {
 	var attempts int
-	err := retryLayerMaterialize(context.Background(), "sha256:layer", func() error {
+	err := retryRead(context.Background(), "sha256:layer", func() error {
 		attempts++
 		return errors.New("layer not found")
 	})
 	require.EqualError(t, err, "layer not found")
-	require.Equal(t, layerMaterializeAttempts, attempts)
+	require.Equal(t, readAttempts, attempts)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	attempts = 0
-	err = retryLayerMaterialize(ctx, "sha256:layer", func() error {
+	err = retryRead(ctx, "sha256:layer", func() error {
 		attempts++
 		cancel()
 		return context.Canceled

@@ -2,6 +2,7 @@ package clip
 
 import (
 	"context"
+	"io"
 	"path"
 	"strconv"
 	"sync"
@@ -24,7 +25,9 @@ type FSNode struct {
 	dirEntries     []fuse.DirEntry
 }
 
-const clipFileViewFDCacheSize = 2048
+// An open file keeps its space on disk after the cache evicts it, so only the
+// ones being read are worth keeping open.
+const clipFileViewFDCacheSize = 512
 
 type clipFileHandle struct {
 	node *FSNode
@@ -87,18 +90,19 @@ func (fh *clipFileHandle) readClientLocalFileView(ctx context.Context, dest []by
 		return nil, false, fs.OK
 	}
 
-	file, err := fh.node.filesystem.openViewFile(view.Path)
-	if err != nil {
-		if traceRead {
-			fh.node.observeRead(ctx, fh.node.clientLocalFileViewReadTrace(view, off, readLen, 0, started, err))
+	dest = dest[:readLen]
+	err = fh.node.filesystem.viewFiles.ReadAt(view.Path, dest, view.Offset)
+	if traceRead {
+		var bytesRead int64
+		if err == nil {
+			bytesRead = readLen
 		}
+		fh.node.observeRead(ctx, fh.node.clientLocalFileViewReadTrace(view, off, readLen, bytesRead, started, err))
+	}
+	if err != nil {
 		return nil, false, fs.OK
 	}
-
-	if traceRead {
-		fh.node.observeRead(ctx, fh.node.clientLocalFileViewReadTrace(view, off, readLen, int64(view.Length), started, nil))
-	}
-	return fuse.ReadResultFd(file.Fd(), view.Offset, view.Length), true, fs.OK
+	return fuse.ReadResultData(dest), true, fs.OK
 }
 
 func (n *FSNode) OnAdd(ctx context.Context) {
@@ -207,6 +211,9 @@ func (n *FSNode) readData(ctx context.Context, dest []byte, off int64) (fuse.Rea
 		return fuse.ReadResultData(dest[:0]), fs.OK
 	}
 
+	ctx, done := ignoreSignals(ctx)
+	defer done()
+
 	var nRead int
 	var err error
 	readStart := time.Now()
@@ -238,17 +245,7 @@ func (n *FSNode) readData(ctx context.Context, dest []byte, off int64) (fuse.Rea
 	//   3. OCI registry (download + decompress)
 	if n.clipNode.Remote != nil {
 		// OCI mode - storage layer handles all caching
-		if contextStorage, ok := n.filesystem.storage.(storage.ContextClipStorageInterface); ok {
-			nRead, err = contextStorage.ReadFileContext(ctx, n.clipNode, dest[:readLen], off)
-		} else {
-			nRead, err = n.filesystem.storage.ReadFile(n.clipNode, dest[:readLen], off)
-		}
-		if err != nil {
-			// The process sees EIO with no detail; leave the cause where an
-			// operator can find it.
-			log.Warn().Err(err).Str("path", n.clipNode.Path).Int64("offset", off).Int64("length", readLen).Msg("read failed, returning EIO to the container")
-			return nil, syscall.EIO
-		}
+		nRead, err = n.readStorage(ctx, dest[:readLen], off)
 	} else {
 		// Legacy mode - use file-level ContentCache
 		// Attempt to read from cache first for legacy archives
@@ -273,7 +270,9 @@ func (n *FSNode) readData(ctx context.Context, dest []byte, off int64) (fuse.Rea
 				var content []byte
 				content, cacheErr = n.filesystem.contentCache.GetContent(n.clipNode.ContentHash, off, readLen, struct{ RoutingKey string }{RoutingKey: n.clipNode.ContentHash})
 				if cacheErr == nil {
-					nRead = copy(dest, content)
+					if nRead = copy(dest[:readLen], content); int64(nRead) != readLen {
+						cacheErr = io.ErrUnexpectedEOF
+					}
 				}
 			}
 			if cacheErr == nil {
@@ -308,25 +307,31 @@ func (n *FSNode) readData(ctx context.Context, dest []byte, off int64) (fuse.Rea
 				// Cache miss - read from storage and populate cache
 				readSource = n.legacyArchiveSource()
 				nRead, err = n.readLegacyArchiveObserved(ctx, dest[:readLen], off, readLen)
-				if err != nil {
-					return nil, syscall.EIO
+				if err == nil {
+					n.maybeWarmLegacyContentCache()
 				}
-
-				n.maybeWarmLegacyContentCache()
 				log.Debug().Str("path", n.clipNode.Path).Int64("offset", off).Int64("length", readLen).Msg("Cache miss")
 			}
 		} else {
 			// No cache available or local storage - read directly
 			readSource = n.legacyArchiveSource()
 			nRead, err = n.readLegacyArchiveObserved(ctx, dest[:readLen], off, readLen)
-			if err != nil {
-				return nil, syscall.EIO
+			if err == nil {
+				n.maybeWarmLegacyContentCache()
 			}
-			n.maybeWarmLegacyContentCache()
 		}
 	}
 
-	return fuse.ReadResultData(dest[:nRead]), fs.OK
+	if err == nil && int64(nRead) != readLen {
+		err = io.ErrUnexpectedEOF
+	}
+	if err != nil {
+		// The process sees EIO with no detail; leave the cause where an
+		// operator can find it.
+		log.Warn().Err(err).Str("path", n.clipNode.Path).Int64("offset", off).Int64("length", readLen).Int("read", nRead).Msg("read failed, returning EIO to the container")
+		return nil, syscall.EIO
+	}
+	return fuse.ReadResultData(dest[:readLen]), fs.OK
 }
 
 func (n *FSNode) clampedReadLength(off int64, requested int64) int64 {
@@ -416,9 +421,16 @@ func (n *FSNode) readTracingEnabled() bool {
 	return n != nil && n.filesystem != nil && n.filesystem.readTraceObserver != nil
 }
 
+func (n *FSNode) readStorage(ctx context.Context, dest []byte, off int64) (int, error) {
+	if contextStorage, ok := n.filesystem.storage.(storage.ContextClipStorageInterface); ok {
+		return contextStorage.ReadFileContext(ctx, n.clipNode, dest, off)
+	}
+	return n.filesystem.storage.ReadFile(n.clipNode, dest, off)
+}
+
 func (n *FSNode) readLegacyArchiveObserved(ctx context.Context, dest []byte, off int64, readLen int64) (int, error) {
 	startedAt := time.Now()
-	nRead, err := n.filesystem.storage.ReadFile(n.clipNode, dest, off)
+	nRead, err := n.readStorage(ctx, dest, off)
 	n.observeLegacyRead(ctx, common.ReadTraceEvent{
 		Operation: "clip.archive_read",
 		Source:    n.legacyArchiveSource(),

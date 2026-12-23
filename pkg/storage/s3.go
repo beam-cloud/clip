@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -32,8 +33,7 @@ type S3ClipStorage struct {
 	secretKey      string
 	metadata       *common.ClipArchiveMetadata
 	localCachePath string
-	cachedLocally  bool
-	cacheFile      *os.File
+	cached         atomic.Pointer[os.File] // the whole archive, once it is on disk
 }
 
 type S3ClipStorageOpts struct {
@@ -86,8 +86,6 @@ func NewS3ClipStorage(metadata *common.ClipArchiveMetadata, opts S3ClipStorageOp
 		secretKey:      secretKey,
 		metadata:       metadata,
 		localCachePath: opts.CachePath,
-		cachedLocally:  false,
-		cacheFile:      nil,
 	}
 
 	if opts.CachePath != "" {
@@ -95,8 +93,7 @@ func NewS3ClipStorage(metadata *common.ClipArchiveMetadata, opts S3ClipStorageOp
 		if err != nil {
 			return nil, fmt.Errorf("failed to open cache file <%s>: %v", opts.CachePath, err)
 		}
-		c.cacheFile = cacheFile
-		go c.startBackgroundDownload()
+		go c.startBackgroundDownload(cacheFile)
 	}
 
 	return c, nil
@@ -206,18 +203,24 @@ func (s3c *S3ClipStorage) Upload(ctx context.Context, archivePath string, progre
 	return nil
 }
 
-func (s3c *S3ClipStorage) startBackgroundDownload() {
+func (s3c *S3ClipStorage) startBackgroundDownload(cacheFile *os.File) {
+	defer func() {
+		if s3c.cached.Load() != cacheFile {
+			cacheFile.Close()
+		}
+	}()
+
 	totalSize, err := s3c.getFileSize()
 	if err != nil {
 		log.Error().Msgf("Unable to get file size: %v", err)
 		return
 	}
 
-	cacheFileInfo, err := s3c.cacheFile.Stat()
+	cacheFileInfo, err := cacheFile.Stat()
 	if err == nil {
 		if cacheFileInfo.Size() == totalSize {
 			log.Info().Msgf("Cache file <%s> exists.\n", s3c.localCachePath)
-			s3c.cachedLocally = true
+			s3c.cached.Store(cacheFile)
 			return
 		}
 	}
@@ -267,29 +270,29 @@ func (s3c *S3ClipStorage) startBackgroundDownload() {
 		return
 	}
 
-	err = os.Rename(tmpCacheFile, s3c.localCachePath)
+	// A file with the right size counts as complete, so its bytes have to be on
+	// disk before it gets its name.
+	err = f.Sync()
+	if err == nil {
+		err = os.Rename(tmpCacheFile, s3c.localCachePath)
+	}
 	if err != nil {
 		log.Error().Msgf("Failed to move downloaded file to cache path %q, %v", s3c.localCachePath, err)
+		os.Remove(tmpCacheFile)
 		return
 	}
 
-	// Close open file handle after rename
-	s3c.cacheFile.Close()
-
-	// Re-open cached file
-	cacheFile, err := os.OpenFile(s3c.localCachePath, os.O_RDWR|os.O_CREATE, 0644)
+	downloaded, err := os.Open(s3c.localCachePath)
 	if err != nil {
 		return
 	}
 
 	log.Info().Msgf("Archive <%v> cached in %v", s3c.localCachePath, time.Since(startTime))
-
-	s3c.cacheFile = cacheFile
-	s3c.cachedLocally = true
+	s3c.cached.Store(downloaded)
 }
 
 func (s3c *S3ClipStorage) CachedLocally() bool {
-	return s3c.cachedLocally
+	return s3c.cached.Load() != nil
 }
 
 func (s3c *S3ClipStorage) getFileSize() (int64, error) {
@@ -306,34 +309,22 @@ func (s3c *S3ClipStorage) getFileSize() (int64, error) {
 	return *resp.ContentLength, nil
 }
 
-func (s3c *S3ClipStorage) getContentFromSource(dest []byte, start, end int64) (int, error) {
-	n, err := s3c.downloadChunk(dest, start, end)
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+func (s3c *S3ClipStorage) ReadFile(node *common.ClipNode, dest []byte, off int64) (int, error) {
+	return s3c.ReadFileContext(context.Background(), node, dest, off)
 }
 
-func (s3c *S3ClipStorage) ReadFile(node *common.ClipNode, dest []byte, off int64) (int, error) {
+func (s3c *S3ClipStorage) ReadFileContext(ctx context.Context, node *common.ClipNode, dest []byte, off int64) (int, error) {
 	start := node.DataPos + off
-	end := start + int64(len(dest)) - 1
-
-	if !s3c.cachedLocally {
-		return s3c.getContentFromSource(dest, start, end)
+	if cached := s3c.cached.Load(); cached != nil {
+		if n, err := cached.ReadAt(dest, start); err == nil {
+			return n, nil
+		}
 	}
-
-	// Read from local cache
-	n, err := s3c.cacheFile.ReadAt(dest, start)
-	if err != nil {
-		// Fall back to remote source if local cache file fails for some reason
-		return s3c.getContentFromSource(dest, start, end)
-	}
-
-	return n, nil
+	return s3c.download(ctx, dest, start)
 }
 
 func (s3c *S3ClipStorage) ClientLocalFileView(ctx context.Context, node *common.ClipNode, off int64, length int64) (ClientLocalFileView, bool, error) {
-	if node == nil || node.NodeType != common.FileNode || !s3c.cachedLocally || s3c.localCachePath == "" || length <= 0 || off < 0 {
+	if node == nil || node.NodeType != common.FileNode || !s3c.CachedLocally() || s3c.localCachePath == "" || length <= 0 || off < 0 {
 		return ClientLocalFileView{}, false, nil
 	}
 	if off >= node.DataLen {
@@ -353,26 +344,29 @@ func (s3c *S3ClipStorage) ClientLocalFileView(ctx context.Context, node *common.
 	}, true, nil
 }
 
-func (s3c *S3ClipStorage) downloadChunk(dest []byte, start int64, end int64) (int, error) {
-	rangeHeader := fmt.Sprintf("bytes=%d-%d", start, end)
-	getObjectInput := &s3.GetObjectInput{
+// download fills dest with the archive's bytes from start on. A connection that
+// breaks off ends the body early, and the rest is asked for again.
+func (s3c *S3ClipStorage) download(ctx context.Context, dest []byte, start int64) (int, error) {
+	read := 0
+	err := retryRead(ctx, s3c.key, func() error {
+		n, err := s3c.downloadRange(ctx, dest[read:], start+int64(read))
+		read += n
+		return err
+	})
+	return read, err
+}
+
+func (s3c *S3ClipStorage) downloadRange(ctx context.Context, dest []byte, start int64) (int, error) {
+	resp, err := s3c.svc.GetObject(ctx, &s3.GetObjectInput{
 		Bucket: aws.String(s3c.bucket),
 		Key:    aws.String(s3c.key),
-		Range:  aws.String(rangeHeader),
-	}
-
-	// Attempt to download chunk from S3
-	resp, err := s3c.svc.GetObject(context.Background(), getObjectInput)
+		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", start, start+int64(len(dest))-1)),
+	})
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
-
-	n, err := io.ReadFull(resp.Body, dest)
-	if err == io.ErrUnexpectedEOF {
-		return n, nil
-	}
-	return n, err
+	return io.ReadFull(resp.Body, dest)
 }
 
 func (s3c *S3ClipStorage) Metadata() *common.ClipArchiveMetadata {
@@ -380,8 +374,8 @@ func (s3c *S3ClipStorage) Metadata() *common.ClipArchiveMetadata {
 }
 
 func (s3c *S3ClipStorage) Cleanup() error {
-	if s3c.cacheFile != nil {
-		s3c.cacheFile.Close()
+	if cached := s3c.cached.Load(); cached != nil {
+		cached.Close()
 	}
 
 	return nil

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -91,6 +90,9 @@ type StoreS3Options struct {
 }
 
 const immutableMetadataCacheTimeout = 24 * time.Hour
+
+// readAhead is how much of an image the kernel reads at a time.
+const readAhead = 1024 * 1024
 
 func immutableFilesystemOptions() *fs.Options {
 	timeout := immutableMetadataCacheTimeout
@@ -225,15 +227,6 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 	}
 
 	root, _ := clipfs.Root()
-	maxWrite := 1024 * 1024
-	if limit := spliceSafeMaxWrite(); limit > 0 && maxWrite > limit {
-		// go-fuse sets max_read = MaxWrite and serves fd-backed reads by
-		// splicing header+payload+one page through a pipe bounded by
-		// fs.pipe-max-size. If a full read doesn't fit, every read falls back
-		// to a copy and go-fuse logs "trySplice: splice: want N bytes".
-		log.Info().Int("max_write", limit).Msg("capping FUSE read/write size to fit fs.pipe-max-size")
-		maxWrite = limit
-	}
 	rawFS := fs.NewNodeFS(root, immutableFilesystemOptions())
 	var extraCapabilities uint64
 	if options.Stateless {
@@ -248,8 +241,11 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 		EnableSymlinkCaching: true,
 		SyncRead:             false,
 		RememberInodes:       true,
-		MaxWrite:             maxWrite,
-		MaxReadAhead:         1024 * 1024,
+		MaxWrite:             1024 * 1024,
+		MaxReadAhead:         readAhead,
+		// go-fuse answers with whatever part of a read fits its pipe, and the
+		// kernel takes a short answer for the end of the file.
+		DisableSplice: true,
 	})
 	if err != nil {
 		_ = archiveStorage.Cleanup()
@@ -261,15 +257,18 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 		go server.Serve()
 		// Finish mount initialization before callers may unmount the server.
 		if err := server.WaitMount(); err != nil {
-			_ = clipfs.closeViewFiles()
+			_ = clipfs.viewFiles.Close()
 			_ = archiveStorage.Cleanup()
 			serverError <- err
 			close(serverError)
 			return err
 		}
+		if err := setReadAhead(options.MountPoint, readAhead); err != nil {
+			log.Info().Err(err).Str("mount_point", options.MountPoint).Msg("image reads keep the kernel's read-ahead")
+		}
 		go func() {
 			server.Wait()
-			_ = clipfs.closeViewFiles()
+			_ = clipfs.viewFiles.Close()
 			_ = archiveStorage.Cleanup()
 
 			close(serverError)
@@ -461,27 +460,4 @@ func CreateAndUploadOCIArchive(ctx context.Context, options CreateFromOCIImageOp
 	}
 
 	return nil
-}
-
-// spliceSafeMaxWrite returns the largest page-aligned FUSE read/write size for
-// which go-fuse's zero-copy splice path (header + payload + one extra page)
-// fits in the kernel's maximum pipe size. Returns 0 if the limit is unknown.
-func spliceSafeMaxWrite() int {
-	content, err := os.ReadFile("/proc/sys/fs/pipe-max-size")
-	if err != nil {
-		return 0
-	}
-	pipeMax, err := strconv.Atoi(strings.TrimSpace(string(content)))
-	if err != nil || pipeMax <= 0 {
-		return 0
-	}
-	return spliceSafeMaxWriteFor(pipeMax, os.Getpagesize())
-}
-
-func spliceSafeMaxWriteFor(pipeMax, pageSize int) int {
-	if pageSize <= 0 || pipeMax <= 2*pageSize {
-		return 0
-	}
-	limit := pipeMax - 2*pageSize
-	return limit - limit%pageSize
 }
