@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -37,13 +36,5 @@ func TestRealFuseUnmountReleasesTheFileSystem(t *testing.T) {
 		require.Equal(t, "data", string(data))
 		require.NoError(t, server.Unmount())
 	}()
-	for deadline := time.Now().Add(10 * time.Second); ; {
-		runtime.GC()
-		select {
-		case <-released:
-			return
-		case <-time.After(50 * time.Millisecond):
-			require.True(t, time.Now().Before(deadline), "the unmounted file system is still in memory")
-		}
-	}
+	requireReleased(t, released)
 }

@@ -77,8 +77,9 @@ func NewFileSystem(s storage.ClipStorageInterface, opts ClipFileSystemOpts) (*Cl
 	return cfs, nil
 }
 
-// Close ends the file system once its server has stopped. Until then, the
-// goroutine that serves cacheEventChan keeps all of it in memory.
+// Close ends the file system once its server has stopped. The goroutine that
+// serves cacheEventChan keeps all of it in memory until then, and until the
+// files still queued are stored.
 func (cfs *ClipFileSystem) Close() error {
 	cfs.closeOnce.Do(func() { close(cfs.closed) })
 	return cfs.viewFiles.Close()
@@ -120,50 +121,67 @@ func (cfs *ClipFileSystem) clearCachingStatus(hash string) {
 	cfs.cachingStatusMu.Unlock()
 }
 
+// processCacheEvents stores the files CacheFile queues. Once the file system
+// is closed it stores those still queued, and returns.
 func (cfs *ClipFileSystem) processCacheEvents() {
 	for {
-		var cacheEvent cacheEvent
 		select {
+		case event := <-cfs.cacheEventChan:
+			cfs.storeFile(event.node.clipNode)
+			continue
 		case <-cfs.closed:
-			return
-		case cacheEvent = <-cfs.cacheEventChan:
 		}
-		clipNode := cacheEvent.node.clipNode
-
-		if clipNode.DataLen > 0 {
-			chunks := make(chan []byte, 1)
-
-			go func(chunks chan []byte) {
-				chunkSize := int64(1 << 25) // 32Mb
-
-				if chunkSize > clipNode.DataLen {
-					chunkSize = clipNode.DataLen
-				}
-
-				for offset := int64(0); offset < clipNode.DataLen; offset += int64(chunkSize) {
-					if (clipNode.DataLen - offset) < chunkSize {
-						chunkSize = clipNode.DataLen - offset
-					}
-
-					fileContent := make([]byte, chunkSize) // Create a new buffer for each chunk
-					nRead, err := cfs.storage.ReadFile(clipNode, fileContent, offset)
-					if err != nil {
-						log.Error().Err(err).Str("path", clipNode.Path).Msg("error reading file for caching")
-						break
-					}
-
-					chunks <- fileContent[:nRead]
-					fileContent = nil
-				}
-
-				close(chunks)
-			}(chunks)
-
-			hash, err := cfs.contentCache.StoreContent(chunks, clipNode.ContentHash, struct{ RoutingKey string }{RoutingKey: clipNode.ContentHash})
-			if err != nil || hash != clipNode.ContentHash {
-				log.Error().Err(err).Str("path", clipNode.Path).Str("hash", clipNode.ContentHash).Msg("error storing file contents")
-				cfs.clearCachingStatus(clipNode.ContentHash)
+		for {
+			select {
+			case event := <-cfs.cacheEventChan:
+				cfs.storeFile(event.node.clipNode)
+			default:
+				return
 			}
 		}
+	}
+}
+
+func (cfs *ClipFileSystem) storeFile(clipNode *common.ClipNode) {
+	if clipNode.DataLen <= 0 {
+		return
+	}
+	chunks := make(chan []byte, 1)
+	// A store may return before it has taken every chunk.
+	stored := make(chan struct{})
+	defer close(stored)
+
+	go func() {
+		defer close(chunks)
+		chunkSize := int64(1 << 25) // 32Mb
+
+		if chunkSize > clipNode.DataLen {
+			chunkSize = clipNode.DataLen
+		}
+
+		for offset := int64(0); offset < clipNode.DataLen; offset += int64(chunkSize) {
+			if (clipNode.DataLen - offset) < chunkSize {
+				chunkSize = clipNode.DataLen - offset
+			}
+
+			fileContent := make([]byte, chunkSize) // Create a new buffer for each chunk
+			nRead, err := cfs.storage.ReadFile(clipNode, fileContent, offset)
+			if err != nil {
+				log.Error().Err(err).Str("path", clipNode.Path).Msg("error reading file for caching")
+				return
+			}
+
+			select {
+			case chunks <- fileContent[:nRead]:
+			case <-stored:
+				return
+			}
+		}
+	}()
+
+	hash, err := cfs.contentCache.StoreContent(chunks, clipNode.ContentHash, struct{ RoutingKey string }{RoutingKey: clipNode.ContentHash})
+	if err != nil || hash != clipNode.ContentHash {
+		log.Error().Err(err).Str("path", clipNode.Path).Str("hash", clipNode.ContentHash).Msg("error storing file contents")
+		cfs.clearCachingStatus(clipNode.ContentHash)
 	}
 }
