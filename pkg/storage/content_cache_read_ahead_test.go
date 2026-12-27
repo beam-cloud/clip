@@ -68,6 +68,40 @@ func TestContentCacheReadAheadStraddlingReadsFetchEachWindowOnce(t *testing.T) {
 	}
 }
 
+// A mounted image nobody reads must not keep its windows in memory, and reads
+// that follow each other must keep them.
+func TestContentCacheReadAheadReleasesIdleWindows(t *testing.T) {
+	const idle = 200 * time.Millisecond
+	cache := &countingContentCache{data: make([]byte, 64)}
+	ra := NewContentCacheReadAhead(cache, ContentCacheReadAheadOptions{WindowBytes: 16, Idle: idle})
+	windows := func() int {
+		ra.mu.Lock()
+		defer ra.mu.Unlock()
+		return len(ra.windows)
+	}
+	read := func() {
+		if _, err := ra.Read("h", 0, make([]byte, 4), struct{ RoutingKey string }{}, 64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		for start := time.Now(); time.Since(start) < 2*idle; time.Sleep(idle / 20) {
+			read()
+		}
+		if windows() == 0 {
+			t.Fatal("windows were released while they were being read")
+		}
+		for deadline := time.Now().Add(20 * idle); windows() > 0; time.Sleep(idle / 20) {
+			if time.Now().After(deadline) {
+				t.Fatal("idle windows were not released")
+			}
+		}
+	}
+	if len(cache.offsets) != 2 {
+		t.Fatalf("fetched %d windows, want one for each busy period", len(cache.offsets))
+	}
+}
+
 func TestWarmPacerOnlyThrottlesWhileForegroundReadsAreRecent(t *testing.T) {
 	s := &OCIClipStorage{}
 	pace := s.warmPacer("layer-a")

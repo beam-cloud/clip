@@ -33,6 +33,8 @@ type ClipFileSystem struct {
 	cacheEventChan        chan cacheEvent
 	cachingStatusMu       sync.Mutex
 	viewFiles             *viewFiles
+	closed                chan struct{}
+	closeOnce             sync.Once
 }
 
 type lookupCacheEntry struct {
@@ -55,6 +57,7 @@ func NewFileSystem(s storage.ClipStorageInterface, opts ClipFileSystemOpts) (*Cl
 		viewFiles:             newViewFiles(clipFileViewFDCacheSize),
 		contentCacheAvailable: opts.ContentCacheAvailable,
 		readTraceObserver:     opts.ReadTraceObserver,
+		closed:                make(chan struct{}),
 	}
 
 	metadata := s.Metadata()
@@ -72,6 +75,13 @@ func NewFileSystem(s storage.ClipStorageInterface, opts ClipFileSystemOpts) (*Cl
 	go cfs.processCacheEvents()
 
 	return cfs, nil
+}
+
+// Close ends the file system once its server has stopped. Until then, the
+// goroutine that serves cacheEventChan keeps all of it in memory.
+func (cfs *ClipFileSystem) Close() error {
+	cfs.closeOnce.Do(func() { close(cfs.closed) })
+	return cfs.viewFiles.Close()
 }
 
 func (cfs *ClipFileSystem) Root() (fs.InodeEmbedder, error) {
@@ -98,7 +108,10 @@ func (cfs *ClipFileSystem) CacheFile(node *FSNode) {
 	cfs.cachingStatusMu.Unlock()
 
 	// Submit cache event
-	cfs.cacheEventChan <- cacheEvent{node: node}
+	select {
+	case cfs.cacheEventChan <- cacheEvent{node: node}:
+	case <-cfs.closed:
+	}
 }
 
 func (cfs *ClipFileSystem) clearCachingStatus(hash string) {
@@ -108,7 +121,13 @@ func (cfs *ClipFileSystem) clearCachingStatus(hash string) {
 }
 
 func (cfs *ClipFileSystem) processCacheEvents() {
-	for cacheEvent := range cfs.cacheEventChan {
+	for {
+		var cacheEvent cacheEvent
+		select {
+		case <-cfs.closed:
+			return
+		case cacheEvent = <-cfs.cacheEventChan:
+		}
 		clipNode := cacheEvent.node.clipNode
 
 		if clipNode.DataLen > 0 {
