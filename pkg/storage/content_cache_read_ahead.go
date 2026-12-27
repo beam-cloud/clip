@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -14,22 +15,29 @@ const (
 	// waste for a reader that touches one page of it.
 	DefaultContentCacheReadAheadBytes = 4 * 1024 * 1024
 	DefaultContentCacheReadAheadSlots = 24
+	// Windows serve reads that follow each other closely. A mounted image may
+	// be idle for days, and would hold up to 96 MiB of them.
+	contentCacheReadAheadIdle = 30 * time.Second
 )
 
 type ContentCacheReadAheadOptions struct {
 	WindowBytes int64
 	MaxWindows  int
+	// Idle is how long after the last read the windows are released.
+	Idle time.Duration
 }
 
 type ContentCacheReadAhead struct {
 	cache       ContentCache
 	windowBytes int64
 	maxWindows  int
+	idle        time.Duration
 
-	mu      sync.Mutex
-	windows map[contentCacheWindowKey][]byte
-	order   []contentCacheWindowKey
-	group   singleflight.Group
+	mu       sync.Mutex
+	windows  map[contentCacheWindowKey][]byte
+	order    []contentCacheWindowKey
+	lastRead time.Time
+	group    singleflight.Group
 
 	inflight    sync.Mutex
 	prefetching map[contentCacheWindowKey]struct{}
@@ -76,10 +84,15 @@ func NewContentCacheReadAhead(cache ContentCache, opts ContentCacheReadAheadOpti
 	if maxWindows <= 0 {
 		maxWindows = DefaultContentCacheReadAheadSlots
 	}
+	idle := opts.Idle
+	if idle <= 0 {
+		idle = contentCacheReadAheadIdle
+	}
 	return &ContentCacheReadAhead{
 		cache:       cache,
 		windowBytes: windowBytes,
 		maxWindows:  maxWindows,
+		idle:        idle,
 		windows:     make(map[contentCacheWindowKey][]byte),
 	}
 }
@@ -277,6 +290,9 @@ func (r *ContentCacheReadAhead) get(key contentCacheWindowKey) ([]byte, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	data, ok := r.windows[key]
+	if ok {
+		r.lastRead = time.Now()
+	}
 	return data, ok
 }
 
@@ -286,6 +302,10 @@ func (r *ContentCacheReadAhead) put(key contentCacheWindowKey, data []byte) {
 	if _, ok := r.windows[key]; ok {
 		return
 	}
+	r.lastRead = time.Now()
+	if len(r.windows) == 0 {
+		time.AfterFunc(r.idle, r.releaseIdle)
+	}
 	r.windows[key] = data
 	r.order = append(r.order, key)
 	for len(r.order) > r.maxWindows {
@@ -294,6 +314,19 @@ func (r *ContentCacheReadAhead) put(key contentCacheWindowKey, data []byte) {
 		r.order = r.order[:len(r.order)-1]
 		delete(r.windows, evict)
 	}
+}
+
+// releaseIdle drops the windows once none has been read for r.idle. One timer
+// runs for as long as there are windows.
+func (r *ContentCacheReadAhead) releaseIdle() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if left := r.idle - time.Since(r.lastRead); left > 0 {
+		time.AfterFunc(left, r.releaseIdle)
+		return
+	}
+	clear(r.windows)
+	r.order = nil
 }
 
 func readContentCacheInto(cache ContentCache, hash string, offset int64, dest []byte, opts struct{ RoutingKey string }) (int64, error) {

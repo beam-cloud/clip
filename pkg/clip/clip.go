@@ -248,6 +248,7 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 		DisableSplice: true,
 	})
 	if err != nil {
+		_ = clipfs.Close()
 		_ = archiveStorage.Cleanup()
 		return nil, nil, nil, fmt.Errorf("could not create server: %v", err)
 	}
@@ -257,7 +258,7 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 		go server.Serve()
 		// Finish mount initialization before callers may unmount the server.
 		if err := server.WaitMount(); err != nil {
-			_ = clipfs.viewFiles.Close()
+			_ = clipfs.Close()
 			_ = archiveStorage.Cleanup()
 			serverError <- err
 			close(serverError)
@@ -268,7 +269,7 @@ func MountArchive(options MountOptions) (func() error, <-chan error, *fuse.Serve
 		}
 		go func() {
 			server.Wait()
-			_ = clipfs.viewFiles.Close()
+			_ = clipfs.Close()
 			_ = archiveStorage.Cleanup()
 
 			close(serverError)
